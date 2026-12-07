@@ -9,7 +9,9 @@ self-contained ChimeraX viewer for the top-ranked pathways.
 The pathways are drawn as spline tubes where
 
 * **colour** encodes confidence (blue = high, red = low) via a robust diverging
-  normalization computed once over all rendered paths,
+  normalization computed once over all rendered paths; the colormap and the
+  range of the colour key can be set instead (``cmap_name``, ``vmin``,
+  ``vcenter``, ``vmax``),
 * **thickness** encodes how many of the rendered paths share each connection
   (the same usage-based scaling as MDPath's original spline export), with the
   absolute radius range **auto-scaled to the size of the structure** so it looks
@@ -56,12 +58,16 @@ class ConfidencePathVisualizer:
             :meth:`null_lookup_from_df` and carried through to the ChimeraX
             markers: ``(c_obs, c_null_med, c_null_iqr_lo, c_null_iqr_hi, rho,
             c_corr, c_min_R)``.
+
+        KEY_STOPS (int): Number of colours the colour key samples from the
+            colormap. Odd, so the middle stop is the centre value.
     """
 
     NAN_RGB = (0.6, 0.6, 0.6)
     AUTOSCALE_FACTOR = 0.0145
     AUTOSCALE_RATIO = 0.25
     RADIUS_ABS_BOUNDS = (0.12, 4.0)  # absolute clamp (A) so tiny/huge systems stay sane
+    KEY_STOPS = 17
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
@@ -184,18 +190,60 @@ class ConfidencePathVisualizer:
 
     @staticmethod
     def build_norm(values, vmin=None, vcenter=None, vmax=None):
-        """Robust diverging normalization (2nd/98th percentile, median centre)."""
+        """Diverging normalization of the colour scale.
+
+        By default it is robust: the ends are the 2nd and 98th percentile of the
+        finite ``values`` and the centre is their median. ``vmin``, ``vcenter``
+        and ``vmax`` fix any of the three, e.g. ``0, 0.5, 1`` for one scale shared
+        by several runs. A fixed value is used as given: a fixed range with
+        ``vmin >= vmax``, or a fixed centre not strictly inside the range,
+        raises ``ValueError`` instead of being replaced. When the range is
+        fixed but the centre is not, and the median falls outside the range,
+        the centre is the middle of the range. With no finite values, the ends
+        not given come from 0..1.
+        """
+        for name, x in (("vmin", vmin), ("vcenter", vcenter), ("vmax", vmax)):
+            if x is not None and not np.isfinite(x):
+                raise ValueError(f"{name} must be a finite number, got {x!r}")
         v = np.asarray([x for x in values if np.isfinite(x)], float)
-        if v.size == 0:
+        if v.size:
+            lo, hi = np.quantile(v, 0.02), np.quantile(v, 0.98)
+            source = " (from the data)"
+        elif vmin is None and vcenter is None and vmax is None:
             return Normalize(0.0, 1.0)
-        lo = np.quantile(v, 0.02) if vmin is None else vmin
-        hi = np.quantile(v, 0.98) if vmax is None else vmax
-        ctr = np.median(v) if vcenter is None else vcenter
+        else:
+            lo, hi = 0.0, 1.0  # no finite value: the ends not given come from 0..1
+            source = " (default, no finite values)"
+        range_fixed = vmin is not None or vmax is not None
+        lo = lo if vmin is None else float(vmin)
+        hi = hi if vmax is None else float(vmax)
         if not lo < hi:
+            if range_fixed:
+                raise ValueError(
+                    "The colour range needs vmin < vmax, got vmin %g%s and vmax %g%s."
+                    % (
+                        lo,
+                        "" if vmin is not None else source,
+                        hi,
+                        "" if vmax is not None else source,
+                    )
+                )
             lo, hi = float(v.min()), float(v.max())
+        if vcenter is not None and not lo < float(vcenter) < hi:
+            raise ValueError(
+                "vcenter %g must lie strictly between vmin %g and vmax %g."
+                % (vcenter, lo, hi)
+            )
         if not lo < hi:
             return Normalize(lo - 1e-6, hi + 1e-6)
-        ctr = min(max(ctr, lo + 1e-9), hi - 1e-9)
+        if vcenter is not None:
+            ctr = float(vcenter)  # strictly inside, checked above
+        elif range_fixed:
+            ctr = np.median(v) if v.size else 0.5 * (lo + hi)
+            if not lo < ctr < hi:
+                ctr = 0.5 * (lo + hi)
+        else:
+            ctr = min(max(np.median(v), lo + 1e-9), hi - 1e-9)
         return TwoSlopeNorm(vmin=lo, vcenter=ctr, vmax=hi)
 
     @classmethod
@@ -262,6 +310,9 @@ class ConfidencePathVisualizer:
         embed_structure: bool = True,
         edge_null_df: pd.DataFrame | None = None,
         color_by: str = "confidence",
+        vmin=None,
+        vcenter=None,
+        vmax=None,
     ) -> dict:
         """Write a single self-contained ChimeraX ``.py`` viewer.
 
@@ -274,7 +325,9 @@ class ConfidencePathVisualizer:
             out_path (str): Output ``.py`` path.
             top_n (int): Number of top paths to render.
             n_samples (int): Spline samples per path.
-            cmap_name (str): Matplotlib diverging colormap (default blue=high/red=low).
+            cmap_name (str): Name of any Matplotlib colormap for the tubes and the
+                key (default ``"RdBu"``: blue = high, red = low). A ``_r`` suffix
+                reverses a map, e.g. ``"RdBu_r"`` or ``"viridis_r"``.
             radius_min, radius_max (float | None): Tube radius range in A. If either
                 is ``None`` the range is auto-scaled to the structure size.
             scale (float): Multiplier applied to the auto-scaled radii.
@@ -293,6 +346,14 @@ class ConfidencePathVisualizer:
                 changes -- the hover text (``P``/``O``/``N``/``R``/``C``/``F``) and
                 the pickable atom attributes are identical either way, so the two
                 viewers differ solely in tube colour.
+            vmin, vcenter, vmax (float | None): Values at the low end, the middle
+                and the high end of the colour key. Each one left at ``None`` is
+                taken from the rendered values (2nd percentile, median, 98th
+                percentile). Values outside the range take the end colours.
+                ``ValueError`` if ``vmin >= vmax`` or ``vcenter`` is not strictly
+                between them. If you fix the range but not the centre and the
+                median lies outside the range, the centre is the middle of the
+                range (see :meth:`build_norm`).
 
         Returns:
             dict: Summary ``{paths, sample_points, radius_min, radius_max, vmin,
@@ -300,11 +361,22 @@ class ConfidencePathVisualizer:
         """
         if color_by not in ("confidence", "c_corr"):
             raise ValueError("color_by must be 'confidence' or 'c_corr'")
-        cmap = (
-            plt.colormaps[cmap_name]
-            if hasattr(plt, "colormaps")
-            else plt.get_cmap(cmap_name)
-        )
+        try:
+            cmap = (
+                plt.colormaps[cmap_name]
+                if hasattr(plt, "colormaps")
+                else plt.get_cmap(cmap_name)
+            )
+        except (KeyError, ValueError):
+            raise ValueError(
+                f"{cmap_name!r} is not a Matplotlib colormap (try RdBu, coolwarm, "
+                "viridis or plasma; add _r to reverse one)"
+            ) from None
+        fixed = [
+            name
+            for name, value in (("vmin", vmin), ("vcenter", vcenter), ("vmax", vmax))
+            if value is not None
+        ]
         lut = cls.conf_lookup_from_df(edge_confidence_df)
         null_lut = cls.null_lookup_from_df(edge_null_df)
 
@@ -427,7 +499,7 @@ class ConfidencePathVisualizer:
             p["node_radius"] = nr
 
         # --- normalization + geometry payload ---
-        norm = cls.build_norm(all_color_conf)
+        norm = cls.build_norm(all_color_conf, vmin=vmin, vcenter=vcenter, vmax=vmax)
         vmin, vmax = float(norm.vmin), float(norm.vmax)
         vcenter = float(getattr(norm, "vcenter", 0.5 * (vmin + vmax)))
 
@@ -492,18 +564,47 @@ class ConfidencePathVisualizer:
             open_structure = "# (structure not embedded)"
 
         data_b64 = _wrap_b64(data_json.encode("utf-8"))
-        c_lo, c_mid, c_hi = (
-            to_hex(cmap(norm(vmin))),
-            to_hex(cmap(norm(vcenter))),
-            to_hex(cmap(norm(vmax))),
+        # The key samples the map at KEY_STOPS evenly spaced points, so it shows
+        # any colormap as the tubes use it; vmin, vcenter and vmax label the
+        # first, middle and last stop (norm puts vcenter at the map's middle).
+        last = cls.KEY_STOPS - 1
+        key_labels = {0: vmin, last // 2: vcenter, last: vmax}
+        key_stops = " ".join(
+            "%s:%s"
+            % (
+                to_hex(cmap(i / last)),
+                "%.2f" % key_labels[i] if i in key_labels else "",
+            )
+            for i in range(cls.KEY_STOPS)
         )
         key_cmd = (
-            "key %s:%.2f %s:%.2f %s:%.2f pos 0.06,0.08 size 0.27,0.03 fontSize 14"
-            % (c_lo, vmin, c_mid, vcenter, c_hi, vmax)
+            "key %s numericLabelSpacing equal pos 0.06,0.08 size 0.27,0.03 fontSize 14"
+            % key_stops
         )
+        if cmap_name == "RdBu":
+            map_desc, map_desc_upper = (
+                "blue = high, red = low",
+                "blue = HIGH, red = LOW",
+            )
+            end_names = ("red", "white", "blue")
+        else:
+            map_desc = "%s, low to high" % cmap_name
+            map_desc_upper = "%s, LOW to HIGH" % cmap_name
+            end_names = tuple(to_hex(cmap(t)) for t in (0.0, 0.5, 1.0))
+        norm_desc = (
+            "diverging; %s set by the user" % ", ".join(fixed)
+            if fixed
+            else "robust, diverging"
+        )
+        scale_labels = [
+            "vmin (%s)" % end_names[0],
+            "vcenter(%s)" % end_names[1],
+            "vmax (%s)" % end_names[2],
+        ]
+        width = max(len(label) for label in scale_labels)  # 14 for RdBu, as before
         label_cmd = (
-            '2dlabels create mdpcap text "MDPath: coloured by %s  (blue = high, red = low)" '
-            "xpos 0.06 ypos 0.13 size 14" % color_desc
+            '2dlabels create mdpcap text "MDPath: coloured by %s  (%s)" '
+            "xpos 0.06 ypos 0.13 size 14" % (color_desc, map_desc)
         )
 
         script = _CHIMERAX_TEMPLATE.format(
@@ -520,6 +621,11 @@ class ConfidencePathVisualizer:
             label_cmd=repr(label_cmd),
             color_desc=color_desc,
             design_desc=design_desc,
+            map_desc_upper=map_desc_upper,
+            norm_desc=norm_desc,
+            vmin_label=scale_labels[0].ljust(width),
+            vcenter_label=scale_labels[1].ljust(width),
+            vmax_label=scale_labels[2].ljust(width),
         )
         with open(out_path, "w") as f:
             f.write(script)
@@ -549,7 +655,7 @@ Drag this file onto a ChimeraX window (or:  File > Open, or  open <thisfile>).
 
 Shows the protein together with the top {top_n} MDPath pathways as spline tubes:
 
-  COLOR  = {color_desc}      blue = HIGH, red = LOW, gray = undefined
+  COLOR  = {color_desc}      {map_desc_upper}, gray = undefined
 {design_desc}  WIDTH  = how many paths share a connection (auto-scaled to the structure size;
            radius {rmin:.2f}-{rmax:.2f} A, thin thread .. thick "trunk")
   HOVER  = mouse over any path segment to read its edge and confidence metrics
@@ -559,10 +665,10 @@ Shows the protein together with the top {top_n} MDPath pathways as spline tubes:
            (cv_obs/cv_null); C = experimental corrected score (Cna = unresolved,
            observed below reference); F = finite-replica lower bound.
 
-Normalization (robust, diverging) baked into this file:
-      vmin (red)    = {vmin:.3f}
-      vcenter(white)= {vcenter:.3f}
-      vmax (blue)   = {vmax:.3f}
+Normalization ({norm_desc}) baked into this file:
+      {vmin_label}= {vmin:.3f}
+      {vcenter_label}= {vcenter:.3f}
+      {vmax_label}= {vmax:.3f}
 
 The pathways are a ChimeraX *marker model*, so every point is pickable.
 Generated by MDPath ConfidencePathVisualizer.
