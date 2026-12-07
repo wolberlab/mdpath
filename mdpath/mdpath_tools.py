@@ -468,11 +468,13 @@ def confidence_spline():
 
     Builds ``confidence_paths_chimerax.py`` from the standard MDPath confidence
     outputs. The paths are drawn as spline tubes where colour encodes confidence
-    (blue = high, red = low), thickness encodes how many paths share a connection
-    (auto-scaled to the structure size), and hovering a path shows its confidence.
-    The structure and geometry are embedded, so the output is a single file you
-    drag onto a ChimeraX window. It can be called using 'mdpath_confidence_spline'
-    after installation.
+    (blue = high, red = low, or a colormap of your choice), thickness encodes how
+    many paths share a connection (auto-scaled to the structure size), and hovering
+    a path shows its confidence. The structure and geometry are embedded, so the
+    output is a single file you drag onto a ChimeraX window. It can be called using
+    'mdpath_confidence_spline' after installation. Run it again with -cmap and
+    -vmin/-vcenter/-vmax to recolour or rescale the colour key of a finished run;
+    nothing is recomputed.
 
     Command-line inputs:
         -paths (str): top_pathways.pkl from the MDPath analysis.
@@ -493,8 +495,17 @@ def confidence_spline():
 
         -scale (float): Multiplier on the auto-scaled tube radii (default: 1.0).
 
+        -cmap (str): Matplotlib colormap of the tubes and the key (default: RdBu,
+        blue = high, red = low). Add _r to reverse a map, e.g. RdBu_r or viridis_r.
+
+        -vmin / -vcenter / -vmax (float): Values at the low end, middle and high end
+        of the colour key (default: 2nd percentile, median and 98th percentile of
+        the rendered confidences). Values outside the range take the end colours.
+
     Command-line usage:
         $ mdpath_confidence_spline -paths top_pathways.pkl -coords residue_coordinates.pkl -conf edge_confidence.csv
+
+        $ mdpath_confidence_spline -paths top_pathways.pkl -coords residue_coordinates.pkl -conf edge_confidence.csv -cmap viridis -vmin 0 -vcenter 0.5 -vmax 1
     """
     from mdpath.src.path_confidence_viz import ConfidencePathVisualizer
 
@@ -538,6 +549,34 @@ def confidence_spline():
     parser.add_argument(
         "-scale", dest="scale", help="Multiplier on auto-scaled radii.", default=1.0
     )
+    parser.add_argument(
+        "-cmap",
+        dest="cmap",
+        help="Matplotlib colormap of tubes and key (default RdBu: blue = high, "
+        "red = low).\nAdd _r to reverse a map, e.g. RdBu_r or viridis_r.",
+        default="RdBu",
+    )
+    parser.add_argument(
+        "-vmin",
+        dest="vmin",
+        type=float,
+        help="Value at the low end of the colour key (default: 2nd percentile).",
+        default=None,
+    )
+    parser.add_argument(
+        "-vcenter",
+        dest="vcenter",
+        type=float,
+        help="Value at the middle colour of the key (default: median).",
+        default=None,
+    )
+    parser.add_argument(
+        "-vmax",
+        dest="vmax",
+        type=float,
+        help="Value at the high end of the colour key (default: 98th percentile).",
+        default=None,
+    )
     args = parser.parse_args()
 
     with open(args.paths, "rb") as f:
@@ -547,25 +586,36 @@ def confidence_spline():
     edge_confidence_df = pd.read_csv(args.conf)
     edge_null_df = pd.read_csv(args.null) if args.null else None
 
-    summary = ConfidencePathVisualizer.write_chimerax_script(
-        top_pathways,
-        residue_coordinates,
-        edge_confidence_df,
-        pdb_file=args.pdb,
-        out_path=args.out,
-        top_n=int(args.top),
-        radius_min=None if args.radiusmin is None else float(args.radiusmin),
-        radius_max=None if args.radiusmax is None else float(args.radiusmax),
-        scale=float(args.scale),
-        edge_null_df=edge_null_df,
-    )
+    try:
+        summary = ConfidencePathVisualizer.write_chimerax_script(
+            top_pathways,
+            residue_coordinates,
+            edge_confidence_df,
+            pdb_file=args.pdb,
+            out_path=args.out,
+            top_n=int(args.top),
+            cmap_name=args.cmap,
+            radius_min=None if args.radiusmin is None else float(args.radiusmin),
+            radius_max=None if args.radiusmax is None else float(args.radiusmax),
+            scale=float(args.scale),
+            edge_null_df=edge_null_df,
+            vmin=args.vmin,
+            vcenter=args.vcenter,
+            vmax=args.vmax,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     print(
-        "\033[1mSaved {0} ({1} paths, tube radius {2:.2f}-{3:.2f} A). "
+        "\033[1mSaved {0} ({1} paths, tube radius {2:.2f}-{3:.2f} A, colour key "
+        "vmin {4:.3f}, vcenter {5:.3f}, vmax {6:.3f}). "
         "Drag it onto a ChimeraX window.\033[0m".format(
             summary["out_path"],
             summary["paths"],
             summary["radius_min"],
             summary["radius_max"],
+            summary["vmin"],
+            summary["vcenter"],
+            summary["vmax"],
         )
     )
     exit(0)

@@ -213,6 +213,64 @@ def test_build_norm_degenerate_inputs():
     assert norm_const.vmin < norm_const.vmax
 
 
+def test_build_norm_partial_override_keeps_data_for_the_rest():
+    values = [0.2, 0.4, 0.6, 0.8]
+    norm = CPV.build_norm(values, vmin=0.0)
+    assert norm.vmin == 0.0
+    assert norm.vmax == pytest.approx(np.quantile(values, 0.98))
+    assert norm.vcenter == pytest.approx(np.median(values))
+
+
+def test_build_norm_fixed_range_without_data():
+    norm = CPV.build_norm([], vmin=0.2, vmax=0.8)
+    assert (norm.vmin, norm.vcenter, norm.vmax) == (0.2, 0.5, 0.8)
+
+
+@pytest.mark.parametrize(
+    "fixed",
+    [
+        dict(vmin=0.9, vmax=0.1),  # reversed
+        dict(vmin=0.5, vmax=0.5),  # empty
+        dict(vmin=0.99),  # above the data's 98th percentile
+        dict(vcenter=1.5),  # centre outside the data range
+        dict(vmax=0.1),  # below the data's 2nd percentile
+        dict(vmin=0.0, vcenter=0.0, vmax=1.0),  # centre on the low end
+        dict(vmin=0.0, vcenter=1.0, vmax=1.0),  # centre on the high end
+        dict(vmax=float("nan")),
+        dict(vmin=float("-inf")),
+    ],
+)
+def test_build_norm_rejects_impossible_fixed_range(fixed):
+    """A value the user fixed is never silently replaced."""
+    with pytest.raises(ValueError):
+        CPV.build_norm([0.2, 0.4, 0.6, 0.8], **fixed)
+
+
+def test_build_norm_error_names_the_fallback_without_data():
+    with pytest.raises(ValueError, match="no finite values"):
+        CPV.build_norm([float("nan")], vmin=1.5)
+
+
+@pytest.mark.parametrize(
+    "values, fixed, centre",
+    [
+        ([0.6, 0.7, 0.8, 0.9], dict(vmin=0.8, vmax=1.0), 0.9),  # median 0.75 below
+        ([0.5, 0.5, 0.5], dict(vmin=0.0), 0.25),  # median on the data's top end
+    ],
+)
+def test_build_norm_median_outside_fixed_range_takes_the_middle(values, fixed, centre):
+    """A fixed range never squeezes one half of the map into nothing."""
+    norm = CPV.build_norm(values, **fixed)
+    assert norm.vcenter == pytest.approx(centre)
+
+
+def test_build_norm_keeps_a_fixed_centre_and_a_narrow_fixed_range():
+    near_end = CPV.build_norm([0.2, 0.5, 0.8], vmin=0.0, vcenter=1e-10, vmax=1.0)
+    assert near_end.vcenter == 1e-10  # used as given, not nudged
+    narrow = CPV.build_norm([0.2, 0.5, 0.8], vmin=0.0, vmax=1e-9)
+    assert narrow.vmin < narrow.vcenter < narrow.vmax
+
+
 # --------------------------------------------------------------------------- #
 # colour mapping direction + NaN                                               #
 # --------------------------------------------------------------------------- #
@@ -500,9 +558,158 @@ def test_c_corr_viewer_grays_unresolved_edges(tmp_path, fake_chimerax):
 
 
 # --------------------------------------------------------------------------- #
+# user-chosen colormap and colour-key range                                    #
+# --------------------------------------------------------------------------- #
+def _key_stops(cmds):
+    """The ``color:label`` stops of the generated ``key`` command."""
+    key = next(c for c in cmds if c.startswith("key "))
+    tokens = key.split()[1:]
+    at = tokens.index("numericLabelSpacing")
+    assert tokens[at + 1] == "equal"  # stops are evenly spaced positions of the map
+    return tokens[:at]
+
+
+def _rgb255(rgba):
+    return tuple(int(round(c * 255)) for c in rgba[:3])
+
+
+def test_default_key_samples_rdbu_and_labels_the_scale(tmp_path, fake_chimerax):
+    out = tmp_path / "viewer.py"
+    s = CPV.write_chimerax_script(
+        _top_pathways(),
+        _residue_coordinates(),
+        _edge_confidence_df(),
+        out_path=str(out),
+        top_n=3,
+        embed_structure=False,
+    )
+    _run_generated(out)
+    stops = _key_stops(fake_chimerax["cmds"])
+    cmap = matplotlib.colormaps["RdBu"]
+    last = CPV.KEY_STOPS - 1
+    assert len(stops) == CPV.KEY_STOPS
+    assert [stop.split(":")[0] for stop in stops] == [
+        matplotlib.colors.to_hex(cmap(i / last)) for i in range(CPV.KEY_STOPS)
+    ]
+    labels = {
+        i: stop.split(":")[1] for i, stop in enumerate(stops) if stop.split(":")[1]
+    }
+    assert labels == {
+        0: "%.2f" % s["vmin"],
+        last // 2: "%.2f" % s["vcenter"],
+        last: "%.2f" % s["vmax"],
+    }
+    assert any("(blue = high, red = low)" in c for c in fake_chimerax["cmds"])
+    text = out.read_text()
+    assert "Normalization (robust, diverging)" in text
+    assert "vmin (red)    = " in text and "vmax (blue)   = " in text
+
+
+def test_custom_colormap_and_range_reach_tubes_key_and_header(tmp_path, fake_chimerax):
+    out = tmp_path / "viewer_viridis.py"
+    s = CPV.write_chimerax_script(
+        _top_pathways(),
+        _residue_coordinates(),
+        _edge_confidence_df(),
+        out_path=str(out),
+        top_n=3,
+        embed_structure=False,
+        cmap_name="viridis",
+        vmin=0.0,
+        vcenter=0.5,
+        vmax=1.0,
+    )
+    assert (s["vmin"], s["vcenter"], s["vmax"]) == (0.0, 0.5, 1.0)
+    _run_generated(out)
+    cmap = matplotlib.colormaps["viridis"]
+    lut = {
+        tuple(int(round(c * 255)) for c in rgba[:3]) for rgba in cmap(np.arange(cmap.N))
+    }
+    markers = fake_chimerax["markers"]
+    assert markers and all(tuple(m.rgba[:3]) in lut for m in markers)
+    # a confidence of 0.95 sits near the top of a 0..1 viridis scale (yellow-green)
+    top = max(markers, key=lambda m: m.bfactor)
+    assert top.rgba[1] > top.rgba[2]
+    stops = _key_stops(fake_chimerax["cmds"])
+    assert stops[0] == matplotlib.colors.to_hex(cmap(0.0)) + ":0.00"
+    assert stops[CPV.KEY_STOPS // 2].endswith(":0.50")
+    assert stops[-1] == matplotlib.colors.to_hex(cmap(1.0)) + ":1.00"
+    assert any("(viridis, low to high)" in c for c in fake_chimerax["cmds"])
+    text = out.read_text()
+    assert "viridis, LOW to HIGH, gray = undefined" in text
+    assert "Normalization (diverging; vmin, vcenter, vmax set by the user)" in text
+    assert "blue = HIGH" not in text
+    # the three scale lines keep their "=" in one column with longer hex names
+    scale = [
+        ln
+        for ln in text.splitlines()
+        if ln.startswith(("      vmin (", "      vcenter(", "      vmax ("))
+    ]
+    assert len(scale) == 3 and len({ln.index("=") for ln in scale}) == 1
+
+
+def test_values_outside_a_fixed_range_take_the_end_colours(tmp_path, fake_chimerax):
+    out = tmp_path / "viewer_clip.py"
+    CPV.write_chimerax_script(
+        _top_pathways(),
+        _residue_coordinates(),
+        _edge_confidence_df(),  # confidences 0.55 .. 0.95
+        out_path=str(out),
+        top_n=3,
+        embed_structure=False,
+        vmin=0.6,
+        vcenter=0.85,
+        vmax=0.9,
+    )
+    _run_generated(out)
+    cmap = matplotlib.colormaps["RdBu"]
+    markers = fake_chimerax["markers"]
+    below = [m for m in markers if m.bfactor <= 0.59]
+    above = [m for m in markers if m.bfactor >= 0.91]
+    assert below and all(tuple(m.rgba[:3]) == _rgb255(cmap(0.0)) for m in below)
+    assert above and all(tuple(m.rgba[:3]) == _rgb255(cmap(1.0)) for m in above)
+
+
+def test_reversed_colormap_flips_the_tube_colours(tmp_path, fake_chimerax):
+    kwargs = dict(top_n=3, embed_structure=False, vmin=0.0, vcenter=0.5, vmax=1.0)
+    markers, text = {}, {}
+    for name in ("RdBu", "RdBu_r"):
+        out = tmp_path / f"{name}.py"
+        CPV.write_chimerax_script(
+            _top_pathways(),
+            _residue_coordinates(),
+            _edge_confidence_df(),
+            out_path=str(out),
+            cmap_name=name,
+            **kwargs,
+        )
+        fake_chimerax["markers"].clear()
+        _run_generated(out)
+        markers[name] = list(fake_chimerax["markers"])
+        text[name] = out.read_text()
+    top = {name: max(ms, key=lambda m: m.bfactor) for name, ms in markers.items()}
+    assert top["RdBu"].rgba[2] > top["RdBu"].rgba[0]  # high = blue
+    assert top["RdBu_r"].rgba[0] > top["RdBu_r"].rgba[2]  # high = red when reversed
+    assert "RdBu_r, LOW to HIGH" in text["RdBu_r"]
+
+
+def test_unknown_colormap_is_a_clear_error(tmp_path):
+    with pytest.raises(ValueError, match="not a Matplotlib colormap"):
+        CPV.write_chimerax_script(
+            _top_pathways(),
+            _residue_coordinates(),
+            _edge_confidence_df(),
+            out_path=str(tmp_path / "v.py"),
+            embed_structure=False,
+            cmap_name="no_such_map",
+        )
+    assert not (tmp_path / "v.py").exists()
+
+
+# --------------------------------------------------------------------------- #
 # the standalone CLI                                                           #
 # --------------------------------------------------------------------------- #
-def test_confidence_spline_cli(tmp_path, monkeypatch):
+def _cli_argv(tmp_path, out):
     import pickle
 
     paths_pkl = tmp_path / "top_pathways.pkl"
@@ -513,27 +720,26 @@ def test_confidence_spline_cli(tmp_path, monkeypatch):
     with open(coords_pkl, "wb") as f:
         pickle.dump(_residue_coordinates(), f)
     _edge_confidence_df().to_csv(conf_csv, index=False)
-    out = tmp_path / "cli_viewer.py"
+    return [
+        "mdpath_confidence_spline",
+        "-paths",
+        str(paths_pkl),
+        "-coords",
+        str(coords_pkl),
+        "-conf",
+        str(conf_csv),
+        "-o",
+        str(out),
+        "-top",
+        "3",
+        "-pdb",
+        "no_such_structure.pdb",
+    ]
 
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "mdpath_confidence_spline",
-            "-paths",
-            str(paths_pkl),
-            "-coords",
-            str(coords_pkl),
-            "-conf",
-            str(conf_csv),
-            "-o",
-            str(out),
-            "-top",
-            "3",
-            "-pdb",
-            "no_such_structure.pdb",
-        ],
-    )
+
+def test_confidence_spline_cli(tmp_path, monkeypatch):
+    out = tmp_path / "cli_viewer.py"
+    monkeypatch.setattr(sys, "argv", _cli_argv(tmp_path, out))
     from mdpath.mdpath_tools import confidence_spline
 
     with pytest.raises(SystemExit) as exc:
@@ -541,3 +747,57 @@ def test_confidence_spline_cli(tmp_path, monkeypatch):
     assert exc.value.code == 0
     assert out.exists()
     compile(out.read_text(), str(out), "exec")
+
+
+def test_confidence_spline_cli_colour_options(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "cli_viewer_plasma.py"
+    argv = _cli_argv(tmp_path, out)
+    argv += ["-cmap", "plasma", "-vmin", "0", "-vcenter", "0.5", "-vmax", "1"]
+    monkeypatch.setattr(sys, "argv", argv)
+    from mdpath.mdpath_tools import confidence_spline
+
+    with pytest.raises(SystemExit) as exc:
+        confidence_spline()
+    assert exc.value.code == 0
+    text = out.read_text()
+    assert "(plasma, low to high)" in text
+    assert (
+        "vmin (%s)  = 0.000"
+        % matplotlib.colors.to_hex(matplotlib.colormaps["plasma"](0.0))
+        in text
+    )
+    assert "vmin 0.000, vcenter 0.500, vmax 1.000" in capsys.readouterr().out
+
+
+def test_confidence_spline_cli_partial_range(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "cli_viewer_vmin.py"
+    monkeypatch.setattr(sys, "argv", _cli_argv(tmp_path, out) + ["-vmin", "0"])
+    from mdpath.mdpath_tools import confidence_spline
+
+    with pytest.raises(SystemExit) as exc:
+        confidence_spline()
+    assert exc.value.code == 0
+    assert "colour key vmin 0.000, vcenter" in capsys.readouterr().out
+    assert "Normalization (diverging; vmin set by the user)" in out.read_text()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["-vmin", "0.9", "-vmax", "0.1"],
+        ["-vcenter", "2"],
+        ["-cmap", "no_such_map"],
+    ],
+)
+def test_confidence_spline_cli_rejects_bad_colour_options(
+    tmp_path, monkeypatch, capsys, extra
+):
+    out = tmp_path / "cli_viewer_bad.py"
+    monkeypatch.setattr(sys, "argv", _cli_argv(tmp_path, out) + extra)
+    from mdpath.mdpath_tools import confidence_spline
+
+    with pytest.raises(SystemExit) as exc:
+        confidence_spline()
+    assert exc.value.code == 2  # argparse usage error, no traceback
+    assert "error:" in capsys.readouterr().err
+    assert not out.exists()

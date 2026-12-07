@@ -148,3 +148,50 @@ Command-line inputs:
 
 Example usage:
     $ mdpath_spline -json <path_to_json>
+
+
+**mdpath_confidence_spline**
+-----------------------------
+Create a self-contained ChimeraX viewer of the top paths coloured by multi-replica confidence, the same ``confidence_paths_chimerax.py`` that ``mdpath -confidence`` writes. Colour shows the confidence of each connection, tube thickness shows how many of the drawn paths share it, and hovering a path shows its values. The structure is embedded, so the output is a single file you drag onto a ChimeraX window.
+
+Run it again on a finished analysis to recolour the paths or rescale the colour key. Nothing is recomputed.
+
+Inputs:
+
+    -paths      top_pathways.pkl from the MDPath analysis.
+
+    -coords     residue_coordinates.pkl from the MDPath analysis.
+
+    -conf       edge_confidence.csv from an analysis run with -confidence.
+
+    -null       (Optional) edge_null_confidence.csv, adds the block-reference values to the hover text.
+
+    -pdb        (Optional) Structure the paths were computed on (default: first_frame.pdb).
+
+    -top        (Optional) Number of top paths to draw (default: 25).
+
+    -o          (Optional) Output file (default: confidence_paths_chimerax.py).
+
+    -radiusmin  (Optional) Smallest tube radius in Angstrom, instead of the radius scaled to the structure size.
+
+    -radiusmax  (Optional) Largest tube radius in Angstrom.
+
+    -scale      (Optional) Multiplier on the auto-scaled tube radii (default: 1.0).
+
+    -cmap       (Optional) Matplotlib colormap of the tubes and the colour key (default: RdBu, blue = high, red = low). Add _r to reverse a map, e.g. RdBu_r or viridis_r.
+
+    -vmin       (Optional) Value at the low end of the colour key (default: 2nd percentile of the drawn confidences).
+
+    -vcenter    (Optional) Value at the middle colour of the key (default: median of the drawn confidences).
+
+    -vmax       (Optional) Value at the high end of the colour key (default: 98th percentile of the drawn confidences).
+
+By default the colour key spans the confidences of the drawn paths, so every run gets its own scale. To compare runs, give them the same key, for example -vmin 0 -vcenter 0.5 -vmax 1. Values outside the range take the end colours. vmin has to be below vmax, and vcenter strictly between them. Each value you leave out still comes from the data, except that the centre becomes the middle of your range if the median lies outside it. The command prints the range it used.
+
+Example usage:
+
+.. code-block:: text
+
+    mdpath_confidence_spline -paths PATH/top_pathways.pkl -coords PATH/residue_coordinates.pkl -conf PATH/edge_confidence.csv -pdb PATH/first_frame.pdb
+
+    mdpath_confidence_spline -paths PATH/top_pathways.pkl -coords PATH/residue_coordinates.pkl -conf PATH/edge_confidence.csv -pdb PATH/first_frame.pdb -cmap viridis -vmin 0 -vcenter 0.5 -vmax 1 -o confidence_viridis.py
